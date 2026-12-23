@@ -41,6 +41,11 @@ slurmrestd_user:
   gid: 982
 
 slurmd_override_path: /etc/systemd/system/slurmd.service.d/overrides.conf
+# Open-files limit (systemd LimitNOFILE) for slurmd. Keep this bounded: setting
+# it to "infinity" lets slurmd inherit fs.nr_open (~1 billion on some kernels),
+# which makes user environment retrieval (--export=NONE, --get-user-env)
+# time out.
+slurmd_limit_nofile: 1048576
 sackd_override_path: /etc/systemd/system/sackd.service.d/override.conf
 slurmcmd_timeout: 30
 handle_services: true
