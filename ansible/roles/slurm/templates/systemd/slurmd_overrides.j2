@@ -1,4 +1,11 @@
 [Service]
-LimitNOFILE=infinity
+# Bounded open-files limit for slurmd. LimitNOFILE=infinity resolves to
+# fs.nr_open, which is ~1 billion on some kernels (e.g. Rocky Linux 9.9 ACI
+# images). slurmd then spends longer than Slurm's 120 s timeout closing file
+# descriptors when it forks to retrieve a user's environment (--export=NONE,
+# --get-user-env), and jobs are held with user_env_retrieval_failed_requeued_held.
+# 1048576 matches the previous effective value on kernels with the default
+# fs.nr_open and the "nofile 1048576" ulimit used by Cluster Toolkit images.
+LimitNOFILE=1048576
 RestartSec=15s
 Restart=on-failure
