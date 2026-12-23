@@ -1,4 +1,13 @@
 [Service]
-LimitNOFILE=infinity
+# Bounded open-files limit for slurmd. LimitNOFILE=infinity resolves to
+# fs.nr_open, which some distributions set very high (around 1 billion).
+# slurmd then spends longer than Slurm's 120 s timeout closing file descriptors
+# when it forks to retrieve a user's environment (--export=NONE,
+# --get-user-env), and jobs are held with
+# user_env_retrieval_failed_requeued_held.
+# The default (slurmd_limit_nofile: 1048576 in defaults/main.yml) matches the
+# previous effective value on systems with the default fs.nr_open and the
+# common "nofile 1048576" user ulimit.
+LimitNOFILE={{ slurmd_limit_nofile }}
 RestartSec=15s
 Restart=on-failure
