@@ -97,12 +97,17 @@ def test_unexpected_lines_are_skipped(sacct):
         sacct_line(1) + "|extra",
         "short|line",
         sacct_line(2, submit_time="not-a-date"),
-        sacct_line(3, start_time="None"),
     ]
-    sacct.json = [json_job(3, "ok")]
+    assert load() == []
+
+
+@pytest.mark.parametrize("no_time", ["None", "Unknown", ""])
+def test_job_without_start_time_is_loaded(sacct, no_time):
+    sacct.lines = [sacct_line(3, start_time=no_time)]
+    sacct.json = ["unexpected", json_job(3, "ok")]
     rows = load()
     assert [r["job_id_raw"] for r in rows] == [3]
-    assert rows[0]["start_time"] is None
+    assert rows[0]["start_time"] is None and rows[0]["job_name"] == "ok"
 
 
 @pytest.mark.parametrize(
