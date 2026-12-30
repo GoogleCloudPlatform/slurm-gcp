@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 
 import argparse
+import json
 import os
 import shelve
+import time
 import uuid
 from collections import namedtuple
 from datetime import datetime, timezone, timedelta
@@ -35,8 +37,16 @@ job_idx_cache_path = script.parent / "bq_job_idx_cache"
 
 SLURM_TIME_FORMAT = r"%Y-%m-%dT%H:%M:%S"
 
+# Limits for the `sacct --json` call that reads job name, comment and wckey.
+JSON_ATTEMPTS = 3
+JSON_TIMEOUT = 120  # seconds, per attempt
+JSON_RETRY_DELAY = 5  # seconds
+JSON_MAX_JOBS = 10000
+
 
 def make_datetime(time_string):
+    if not time_string or time_string in ("None", "Unknown"):
+        return None
     return datetime.strptime(time_string, SLURM_TIME_FORMAT).replace(
         tzinfo=timezone.utc
     )
@@ -124,7 +134,6 @@ slurm_field_map = {
     "job_id_raw": "JobIDRaw",
     "job_id": "JobID",
     "state": "State",
-    "job_name": "JobName",
     "partition": "Partition",
     "submit_time": "Submit",
     "start_time": "Start",
@@ -139,11 +148,7 @@ slurm_field_map = {
     "uid": "Uid",
     "group": "Group",
     "gid": "Gid",
-    "wckey": "Wckey",
     "qos": "Qos",
-    "comment": "Comment",
-    "admin_comment": "AdminComment",
-    # "extra": "Extra",
     "exit_code": "ExitCode",
     "alloc_cpus": "AllocCPUs",
     "alloc_nodes": "AllocNodes",
@@ -154,6 +159,67 @@ slurm_field_map = {
     "ave_cpu": "AveCPU",
     "tres_usage_tot": "TresUsageInTot",
 }
+# Free-text fields (JobName, Wckey, Comment, AdminComment) are not listed in
+# slurm_field_map; they are read from `sacct --json`, see job_text_fields.
+
+
+def job_text_fields(job):
+    """Returns the free-text BigQuery fields of one `sacct --json` job."""
+
+    def get(obj, key):
+        return obj.get(key) if isinstance(obj, dict) else None
+
+    wckey = get(get(job, "wckey"), "wckey")
+    flags = get(get(job, "wckey"), "flags")
+    if isinstance(wckey, str) and isinstance(flags, list):
+        # sacct --parsable2 marks a default wckey with a leading "*"
+        wckey = ("*" if "ASSIGNED_DEFAULT" in flags else "") + wckey
+    text = {
+        "job_name": get(job, "name"),
+        "wckey": wckey,
+        "comment": get(get(job, "comment"), "job"),
+        "admin_comment": get(get(job, "comment"), "administrator"),
+    }
+    return {k: v for k, v in text.items() if isinstance(v, str)}
+
+
+def job_text_key(job_id, submit):
+    """Key that matches one accounting record across both sacct outputs.
+
+    A job ID can have several records (for example after a requeue); they
+    differ in submit time. `submit` is epoch seconds or a sacct time string.
+    """
+    try:
+        if isinstance(submit, str):
+            submit = datetime.strptime(submit, SLURM_TIME_FORMAT).timestamp()
+        return int(job_id), int(submit)
+    except (ValueError, TypeError):
+        return None
+
+
+def fetch_job_text(sacct_filters):
+    """Best-effort: returns {job_text_key: free-text fields}, or None if unavailable."""
+    for attempt in range(1, JSON_ATTEMPTS + 1):
+        try:
+            out = run(f"{SACCT} {sacct_filters} --json", timeout=JSON_TIMEOUT).stdout
+            jobs = json.loads(out)["jobs"]
+            if not isinstance(jobs, list):
+                raise ValueError("unexpected sacct --json output")
+            text = {}
+            for job in jobs:
+                if not isinstance(job, dict) or not isinstance(job.get("time"), dict):
+                    continue
+                key = job_text_key(job.get("job_id"), job["time"].get("submission"))
+                if key is not None:
+                    # two records with the same key are ambiguous: use neither
+                    text[key] = {} if key in text else job_text_fields(job)
+            return text
+        except Exception as e:
+            print(f"sacct --json attempt {attempt}/{JSON_ATTEMPTS} failed: {e!r}")
+            if attempt < JSON_ATTEMPTS:
+                time.sleep(JSON_RETRY_DELAY)
+    return None
+
 
 # new field name is the key for job_schema. Used to lookup the datatype when
 # creating the job rows
@@ -210,21 +276,40 @@ def load_slurm_jobs(start, end):
     # slurm_fields and bq_fields will be in matching order
     slurm_fields = ",".join(slurm_field_map.values())
     bq_fields = slurm_field_map.keys()
-    cmd = (
-        f"{SACCT} --start {start_iso} --end {end_iso} -X -D --format={slurm_fields} "
-        f"--state={states} --parsable2 --noheader --allusers --duplicates"
+    filters = (
+        f"--start {start_iso} --end {end_iso} -X -D "
+        f"--state={states} --allusers --duplicates"
     )
-    text = run(cmd).stdout.splitlines()
+    cmd = f"{SACCT} {filters} --format={slurm_fields} --parsable2 --noheader"
+    # sacct follows SLURM_TIME_FORMAT; make_datetime needs the standard format
+    env = {**os.environ, "SLURM_TIME_FORMAT": "standard"}
+    text = run(cmd, env=env).stdout.splitlines()
     # zip pairs bq_fields with the value from sacct
-    jobs = [dict(zip(bq_fields, line.split("|"))) for line in text]
+    jobs = []
+    for line in text:
+        parts = line.split("|")
+        if len(parts) != len(slurm_field_map):
+            print(f"skipping sacct line with {len(parts)} fields: {line!r}")
+            continue
+        jobs.append(dict(zip(bq_fields, parts)))
 
     # The job index cache allows us to avoid sending duplicate jobs. This avoids a race condition with updating the database.
     with shelve.open(str(job_idx_cache_path), flag="r") as job_idx_cache:
-        job_rows = [
-            make_job_row(job)
-            for job in jobs
-            if str(job["job_db_uuid"]) not in job_idx_cache
-        ]
+        new_jobs = [j for j in jobs if str(j["job_db_uuid"]) not in job_idx_cache]
+
+    # the JSON call returns the whole window, so the limit applies to the window
+    fetch_text = new_jobs and len(text) <= JSON_MAX_JOBS
+    job_text = fetch_job_text(filters) if fetch_text else None
+    if new_jobs and job_text is None:
+        print(f"job name, comment and wckey not loaded for {len(new_jobs)} jobs")
+    job_rows = []
+    for job in new_jobs:
+        key = job_text_key(job["job_id_raw"], job["submit_time"])
+        job.update((job_text or {}).get(key, {}))
+        try:
+            job_rows.append(make_job_row(job))
+        except (ValueError, KeyError, TypeError) as e:
+            print(f"skipping job {job.get('job_id')!r}: {e!r}")
     return job_rows
 
 
