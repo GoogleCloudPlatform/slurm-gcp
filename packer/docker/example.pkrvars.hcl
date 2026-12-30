@@ -53,7 +53,7 @@ tags = [
 #############
 
 # example slurm_version
-# slurm_version = "25.11.8"
+# slurm_version = "25.11.10"
 
 # Disable some ansible roles here; they are enabled by default
 # install_cuda = false
