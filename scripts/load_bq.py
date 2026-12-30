@@ -45,7 +45,7 @@ JSON_MAX_JOBS = 10000
 
 
 def make_datetime(time_string):
-    if time_string == "None":
+    if not time_string or time_string in ("None", "Unknown"):
         return None
     return datetime.strptime(time_string, SLURM_TIME_FORMAT).replace(
         tzinfo=timezone.utc
@@ -186,7 +186,7 @@ def fetch_job_text(sacct_filters):
             return {
                 str(job["job_id"]): job_text_fields(job)
                 for job in json.loads(out)["jobs"]
-                if isinstance(job.get("job_id"), int)
+                if isinstance(job, dict) and isinstance(job.get("job_id"), int)
             }
         except Exception as e:
             print(f"sacct --json attempt {attempt}/{JSON_ATTEMPTS} failed: {e!r}")
