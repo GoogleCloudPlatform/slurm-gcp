@@ -10,6 +10,10 @@ All notable changes to this project will be documented in this file.
 
 - Upgrade Slurm to 26.11.0
 
+## \[6.13.5\]
+
+- Upgrade Slurm to 26.05.7
+
 ## \[6.13.1\]
 
 - Upgrade Slurm to 26.05.4
@@ -17,6 +21,10 @@ All notable changes to this project will be documented in this file.
 ## \[6.13.0\]
 
 - Upgrade Slurm to 26.05.2
+
+## \[6.12.4\]
+
+- Upgrade Slurm to 25.11.10
 
 ## \[6.12.2\]
 
