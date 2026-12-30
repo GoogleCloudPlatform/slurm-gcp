@@ -14,6 +14,10 @@ All notable changes to this project will be documented in this file.
 
 - Upgrade Slurm to 26.05.2
 
+## \[6.12.4\]
+
+- Upgrade Slurm to 25.11.10
+
 ## \[6.12.2\]
 
 - Modularize package installation with conditional flags
