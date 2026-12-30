@@ -169,25 +169,51 @@ def job_text_fields(job):
     def get(obj, key):
         return obj.get(key) if isinstance(obj, dict) else None
 
+    wckey = get(get(job, "wckey"), "wckey")
+    flags = get(get(job, "wckey"), "flags")
+    if isinstance(wckey, str) and isinstance(flags, list):
+        # sacct --parsable2 marks a default wckey with a leading "*"
+        wckey = ("*" if "ASSIGNED_DEFAULT" in flags else "") + wckey
     text = {
         "job_name": get(job, "name"),
-        "wckey": get(get(job, "wckey"), "wckey"),
+        "wckey": wckey,
         "comment": get(get(job, "comment"), "job"),
         "admin_comment": get(get(job, "comment"), "administrator"),
     }
     return {k: v for k, v in text.items() if isinstance(v, str)}
 
 
+def job_text_key(job_id, submit):
+    """Key that matches one accounting record across both sacct outputs.
+
+    A job ID can have several records (for example after a requeue); they
+    differ in submit time. `submit` is epoch seconds or a sacct time string.
+    """
+    try:
+        if isinstance(submit, str):
+            submit = datetime.strptime(submit, SLURM_TIME_FORMAT).timestamp()
+        return int(job_id), int(submit)
+    except (ValueError, TypeError):
+        return None
+
+
 def fetch_job_text(sacct_filters):
-    """Best-effort: returns {job id: free-text fields}, or None if unavailable."""
+    """Best-effort: returns {job_text_key: free-text fields}, or None if unavailable."""
     for attempt in range(1, JSON_ATTEMPTS + 1):
         try:
             out = run(f"{SACCT} {sacct_filters} --json", timeout=JSON_TIMEOUT).stdout
-            return {
-                str(job["job_id"]): job_text_fields(job)
-                for job in json.loads(out)["jobs"]
-                if isinstance(job, dict) and isinstance(job.get("job_id"), int)
-            }
+            jobs = json.loads(out)["jobs"]
+            if not isinstance(jobs, list):
+                raise ValueError("unexpected sacct --json output")
+            text = {}
+            for job in jobs:
+                if not isinstance(job, dict) or not isinstance(job.get("time"), dict):
+                    continue
+                key = job_text_key(job.get("job_id"), job["time"].get("submission"))
+                if key is not None:
+                    # two records with the same key are ambiguous: use neither
+                    text[key] = {} if key in text else job_text_fields(job)
+            return text
         except Exception as e:
             print(f"sacct --json attempt {attempt}/{JSON_ATTEMPTS} failed: {e!r}")
             if attempt < JSON_ATTEMPTS:
@@ -255,7 +281,9 @@ def load_slurm_jobs(start, end):
         f"--state={states} --allusers --duplicates"
     )
     cmd = f"{SACCT} {filters} --format={slurm_fields} --parsable2 --noheader"
-    text = run(cmd).stdout.splitlines()
+    # sacct follows SLURM_TIME_FORMAT; make_datetime needs the standard format
+    env = {**os.environ, "SLURM_TIME_FORMAT": "standard"}
+    text = run(cmd, env=env).stdout.splitlines()
     # zip pairs bq_fields with the value from sacct
     jobs = []
     for line in text:
@@ -269,12 +297,15 @@ def load_slurm_jobs(start, end):
     with shelve.open(str(job_idx_cache_path), flag="r") as job_idx_cache:
         new_jobs = [j for j in jobs if str(j["job_db_uuid"]) not in job_idx_cache]
 
-    job_text = fetch_job_text(filters) if 0 < len(new_jobs) <= JSON_MAX_JOBS else None
+    # the JSON call returns the whole window, so the limit applies to the window
+    fetch_text = new_jobs and len(text) <= JSON_MAX_JOBS
+    job_text = fetch_job_text(filters) if fetch_text else None
     if new_jobs and job_text is None:
         print(f"job name, comment and wckey not loaded for {len(new_jobs)} jobs")
     job_rows = []
     for job in new_jobs:
-        job.update((job_text or {}).get(job["job_id_raw"], {}))
+        key = job_text_key(job["job_id_raw"], job["submit_time"])
+        job.update((job_text or {}).get(key, {}))
         try:
             job_rows.append(make_job_row(job))
         except (ValueError, KeyError, TypeError) as e:
